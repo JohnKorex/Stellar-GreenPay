@@ -8,11 +8,12 @@ const router = express.Router();
 const { v4: uuid } = require("uuid");
 const QRCode = require("qrcode");
 const pool = require("../db/pool");
+const logger = require("../logger");
 const { logAdminAction } = require("../services/audit");
 const { mapProjectRow, mapProjectMilestoneRow, updateWebhook, computeBadges } = require("../services/store");
 const {
   getOnChainProject,
-getProjectDonationEvents,
+  getProjectDonationEvents,
   getRegisteredProjectIdFromTransaction,
   buildSetFundingDeadlineTx,
   CONTRACT_ID,
@@ -22,7 +23,8 @@ getProjectDonationEvents,
 const { enqueueAISummary } = require("../services/summaryQueue");
 const { Contract, TransactionBuilder } = require("@stellar/stellar-sdk");
 const redis = require("../services/redis");
-const { adminRequired, adminTokenRequired } = require("../middleware/auth");
+const { adminRequired, adminTokenRequired, isValidAdminKey, verifyToken } = require("../middleware/auth");
+const { validateWebhookUrl } = require("../services/webhook");
 const { z } = require("zod");
 const { sanitizedStringField } = require("../middleware/validation");
 const { assertPublicHttpUrl, SsrfValidationError } = require("../utils/ssrf");
@@ -341,7 +343,7 @@ router.get("/", async (req, res, next) => {
         category,
         status,
         verified,
-search: search || q,
+        search: search || q,
         sort: sortField,
         limit: pageSize,
         cursor: cursor || null,
@@ -367,10 +369,10 @@ search: search || q,
     if (verified === "true") {
       where.push("verified = true");
     }
-const searchTerm = q || search;
+    const searchTerm = q || search;
     if (searchTerm && typeof searchTerm === "string") {
       values.push(searchTerm.trim());
-      where.push(`search_vector @@ websearch_to_tsquery('english', $${values.length})`);
+      where.push(`unaccent(name) ILIKE unaccent('%' || $${values.length} || '%')`);
     }
 
     if (cursor) {
@@ -388,7 +390,7 @@ const searchTerm = q || search;
       values.push(sortValue, id);
       const sortValIdx = values.length - 1;
       const idIdx = values.length;
-where.push(
+      where.push(
         `(${sortField} < $${sortValIdx} OR (${sortField} = $${sortValIdx} AND id < $${idIdx}))`,
       );
     }
@@ -396,7 +398,9 @@ where.push(
     values.push(pageSize + 1);
     const limitIdx = values.length;
 
-    let query = "SELECT * FROM projects ";
+    let query = `SELECT projects.*,
+      COALESCE((SELECT SUM(d.amount) FROM donations d WHERE d.project_id = projects.id AND d.currency = 'USDC'), 0) AS raised_usdc
+      FROM projects `;
     if (where.length) {
       query += "WHERE " + where.join(" AND ") + " ";
     }
@@ -602,7 +606,7 @@ router.get("/:id/verify", async (req, res) => {
       },
     });
   } catch (err) {
-    console.error(`[verify] Error checking on-chain status for project ${req.params.id}:`, err);
+    logger.error({ event: "project_verify_onchain_error", projectId: req.params.id, err }, `[verify] Error checking on-chain status for project ${req.params.id}: ${err.message}`);
     res.status(500).json({
       success: false,
       error: "Failed to verify on-chain status",
@@ -944,6 +948,14 @@ router.post("/admin/register", adminTokenRequired, async (req, res) => {
 
     const contract = new Contract(CONTRACT_ID);
     const sourceAccount = await server.loadAccount(adminAddress);
+    const projectGoalResult = await pool.query(
+      "SELECT goal_xlm FROM projects WHERE id = $1",
+      [projectId],
+    );
+    const goalStroops = BigInt(Math.round(Number(projectGoalResult.rows[0]?.goal_xlm || 0) * 10_000_000));
+    if (goalStroops <= 0n) {
+      return res.status(400).json({ success: false, error: "Project must have a positive funding goal before on-chain registration" });
+    }
 
     const tx = new TransactionBuilder(sourceAccount, {
       fee: "1000",
@@ -957,8 +969,10 @@ router.post("/admin/register", adminTokenRequired, async (req, res) => {
           name,
           wallet,
           parseInt(co2PerXLM),
+          1n,
         ),
       )
+      .addOperation(contract.call("set_project_goal", adminAddress, projectId, goalStroops))
       .setTimeout(30)
       .build();
 
@@ -1107,7 +1121,9 @@ router.get("/:id", async (req, res, next) => {
     }
 
     const projectResult = await pool.query(
-      "SELECT * FROM projects WHERE id = $1",
+      `SELECT projects.*,
+         COALESCE((SELECT SUM(d.amount) FROM donations d WHERE d.project_id = projects.id AND d.currency = 'USDC'), 0) AS raised_usdc
+       FROM projects WHERE id = $1`,
       [req.params.id],
     );
     if (!projectResult.rows[0])
@@ -1166,7 +1182,7 @@ router.get("/:id", async (req, res, next) => {
       [req.params.id],
     );
 
-// Funding deadline / auto-refund metadata (may be null if not configured).
+    // Funding deadline / auto-refund metadata (may be null if not configured).
     const fundingDeadline = await fetchFundingDeadline(req.params.id);
 
     // Follower count + optional isFollowing from wallet-only project_follows rows.
@@ -2464,7 +2480,7 @@ module.exports = router;
 // Export internal functions for testing
 if (process.env.NODE_ENV === "test") {
   module.exports.mapCampaignRow = mapCampaignRow;
-module.exports.getUsdcToXlmRate = getUsdcToXlmRate;
+  module.exports.getUsdcToXlmRate = getUsdcToXlmRate;
   module.exports.fetchCampaignsForProject = fetchCampaignsForProject;
   module.exports.mapFundingDeadlineRow = mapFundingDeadlineRow;
   module.exports.fetchFundingDeadline = fetchFundingDeadline;
